@@ -3,7 +3,7 @@ name: release-scrcpy-bridge
 on:
   pull_request:
   push:
-    tags: ["scrcpy-bridge-v*"]
+    tags: ["scrcpy-bridge-v*", "scrcpy-bridge-local-v*"]
 
 concurrency:
   group: scrcpy-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.ref }}
@@ -196,10 +196,33 @@ jobs:
           if-no-files-found: error
           retention-days: 2
 
+  local-release:
+    name: Publish local binaries only
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/scrcpy-bridge-local-v')
+    needs: [linux-dist, macos, windows]
+    runs-on: ubuntu-24.04
+    environment: production
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: scrcpy-*-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/local-input
+          merge-multiple: true
+      - name: Verify and publish the seven archives and their checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/publish-local.sh "$RUNNER_TEMP/local-input/dist-assets"
+
   staging:
     name: Publish complete staging candidate
     needs: [linux-dist, macos, windows]
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/scrcpy-bridge-v')
     runs-on: ubuntu-24.04
     environment: staging
     timeout-minutes: 30

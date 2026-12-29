@@ -25,9 +25,22 @@ grep -Fxq '          toolchain: ${{ env.RUST_RELEASE_TOOLCHAIN }}' <<< "$pr_qual
 grep -Fxq '          scripts/ci-cache-contract-test.sh' <<< "$pr_quality"
 grep -Fxq '          cargo clippy --all-targets --locked' <<< "$pr_quality"
 grep -Fxq '          cargo test --locked' <<< "$pr_quality"
-for release_job in linux linux-dist macos windows staging; do
+for release_job in linux linux-dist macos windows; do
   grep -Fxq "    if: github.event_name == 'push'" <<< "$(job_definition "$release_job")"
 done
+# Local tags must not enter the staging -> production image chain.
+grep -Fxq '    tags: ["scrcpy-bridge-v*", "scrcpy-bridge-local-v*"]' "$workflow"
+grep -Fxq "    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/scrcpy-bridge-v')" <<< "$(job_definition staging)"
+local_job="$(job_definition local-release)"
+grep -Fxq "    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/scrcpy-bridge-local-v')" <<< "$local_job"
+grep -Fxq '    needs: [linux-dist, macos, windows]' <<< "$local_job"
+grep -Fxq '    environment: production' <<< "$local_job"
+grep -Fq 'scripts/publish-local.sh' <<< "$local_job"
+grep -Fq -- '--verify-tag --latest=false' "$root/scripts/publish-local.sh"
+if grep -Eq 'secrets\.|packages:|OCIR|docker/|dispatches' <<< "$local_job"; then
+  echo "Unexpected cloud dependency in local release" >&2
+  exit 1
+fi
 production="$(job_definition production)"
 grep -Fxq '    needs: staging' <<< "$production"
 test "$(grep -c '^    if:' <<< "$production" || true)" = 0
