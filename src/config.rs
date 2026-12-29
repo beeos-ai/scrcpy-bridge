@@ -10,7 +10,7 @@ use clap::Parser;
     version
 )]
 pub struct Cli {
-    /// Use inherited JSON pipes for signaling and input authorization.
+    /// Use inherited JSON pipes for signaling and input authorization (native-touch-ack-v1).
     #[arg(long)]
     pub native_stdio: bool,
 
@@ -254,5 +254,18 @@ impl Cli {
     /// Parse CLI (and environment) into a [`Cli`] struct. Terminates on error.
     pub fn parse_args() -> Self {
         Self::parse()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    #[test]
+    fn advertises_acknowledged_native_touch_to_the_desktop_installer() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(help.contains("--native-stdio"));
+        assert!(help.contains("native-touch-ack-v1"));
     }
 }
