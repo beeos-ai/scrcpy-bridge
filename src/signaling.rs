@@ -20,13 +20,15 @@ use tokio::{
     sync::{mpsc, oneshot, Mutex},
 };
 
+const INPUT_DECISION_MS: u64 = 3_000;
+
 pub enum Signaling {
     Mqtt(MqttSignaling),
     Stdio(Arc<Pipe>),
 }
 pub struct Pipe {
     force_relay: bool,
-    output: Mutex<tokio::io::Stdout>,
+    output: Mutex<Box<dyn tokio::io::AsyncWrite + Send + Unpin>>,
     pending: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     sequence: AtomicU64,
 }
@@ -70,7 +72,7 @@ impl Signaling {
         }
         let pipe = Arc::new(Pipe {
             force_relay: policy == "relay",
-            output: Mutex::new(tokio::io::stdout()),
+            output: Mutex::new(Box::new(tokio::io::stdout())),
             pending: Mutex::new(HashMap::new()),
             sequence: AtomicU64::new(0),
         });
@@ -129,6 +131,17 @@ impl Signaling {
         Ok(())
     }
 
+    /// Native signaling whose output nobody reads.
+    #[cfg(test)]
+    pub fn discard() -> Self {
+        Self::Stdio(Arc::new(Pipe {
+            force_relay: false,
+            output: Mutex::new(Box::new(tokio::io::sink())),
+            pending: Mutex::new(HashMap::new()),
+            sequence: AtomicU64::new(0),
+        }))
+    }
+
     /// The parent holds its shared MCP/human gate from authorization until
     /// input_result. No decision, EOF, or late decision can execute an input.
     pub async fn authorize(&self, viewer: &str, text: &str) -> Result<Option<String>> {
@@ -144,12 +157,12 @@ impl Signaling {
         p.pending.lock().await.insert(id.clone(), tx);
         let sent = p
             .send(
-                json!({"type":"input_request","request_id":id,"viewerId":viewer,"payload":payload}),
+                json!({"type":"input_request","request_id":id,"viewerId":viewer,"timeout_ms":INPUT_DECISION_MS,"payload":payload}),
             )
             .await;
         let allowed = if sent.is_ok() {
             matches!(
-                tokio::time::timeout(Duration::from_secs(3), rx).await,
+                tokio::time::timeout(Duration::from_millis(INPUT_DECISION_MS), rx).await,
                 Ok(Ok(true))
             )
         } else {
@@ -158,9 +171,20 @@ impl Signaling {
         p.pending.lock().await.remove(&id);
         tracing::debug!(request_id=%id, allowed, "native input authorization completed");
         if !allowed {
+            // A decision can arrive just after timeout. The parent may already
+            // be waiting for a write receipt, even though no write is possible.
+            // Resolve that request explicitly; never infer this from silence.
+            self.not_dispatched(&id).await?;
             bail!("human input not authorized");
         }
         Ok(Some(id))
+    }
+    pub async fn not_dispatched(&self, id: &str) -> Result<()> {
+        if let Self::Stdio(p) = self {
+            p.send(json!({"type":"input_result","request_id":id,"outcome":"not_dispatched"}))
+                .await?;
+        }
+        Ok(())
     }
     pub async fn input_result(&self, id: &str, succeeded: bool) -> Result<()> {
         if let Self::Stdio(p) = self {
@@ -200,6 +224,31 @@ async fn read_frame<R: tokio::io::AsyncBufRead + Unpin>(input: &mut R) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn expired_decision_reports_no_dispatch_and_retires_the_waiter() {
+        let (output, input) = tokio::io::duplex(1024);
+        let pipe = Arc::new(Pipe {
+            force_relay: true,
+            output: Mutex::new(Box::new(output)),
+            pending: Mutex::new(HashMap::new()),
+            sequence: AtomicU64::new(0),
+        });
+        let native = Signaling::Stdio(pipe.clone());
+        let mut reader = BufReader::new(input);
+        let check =
+            tokio::spawn(async move { native.authorize("viewer", r#"{"type":"tap"}"#).await });
+        let request = read_frame(&mut reader).await.unwrap();
+        assert_eq!(request["timeout_ms"], INPUT_DECISION_MS);
+        let id = request["request_id"].as_str().unwrap();
+        let receipt = read_frame(&mut reader).await.unwrap();
+        assert!(check.await.unwrap().is_err());
+        assert_eq!(
+            receipt,
+            json!({"type":"input_result", "request_id":id, "outcome":"not_dispatched"})
+        );
+        assert!(pipe.pending.lock().await.remove(id).is_none());
+    }
+
     #[tokio::test]
     async fn frame_limit_applies_before_newline() {
         let bytes = vec![b' '; 128 * 1024 + 1];

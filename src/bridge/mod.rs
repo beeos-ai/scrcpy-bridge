@@ -101,6 +101,10 @@ const SESSION_GRACE: Duration = Duration::from_secs(30);
 /// that finish after a replace must not bind sockets to the new peer.
 static NEXT_INSTALL_ID: AtomicU64 = AtomicU64::new(1);
 
+/// A new session already owns its first encoder start, so a failure of that
+/// start is matched like the failure of any later one.
+const FIRST_ENCODER_GENERATION: u64 = 1;
+
 fn encoder_event_matches(live: (u64, u64), event: (u64, u64)) -> bool {
     live == event
 }
@@ -514,6 +518,9 @@ impl Bridge {
                                 self.health.scrcpy_running.store(false, Ordering::Relaxed);
                                 SCRCPY_RUNNING.set(0);
                                 VIEWER_CONNECTED.set(0);
+                                // Native viewers cannot renegotiate on this peer.
+                                // Retire its input lease and TURN allocation too.
+                                mqtt.closed(&g.viewer_id).await?;
                             }
                         } else {
                             info!(
@@ -569,7 +576,10 @@ impl Bridge {
                             // Managed phone control cannot silently resurrect capture after
                             // USB loss. Retire this exact encoder/peer and let BMA authorize
                             // a new viewing connection with no inherited input lease.
-                            if mqtt.managed() && matches!(reason, "video-eof" | "video-error") {
+                            if reason == "encoder-start-error" && !mqtt.managed() {
+                                continue; // MQTT keeps its peer across encoder failures.
+                            }
+                            if mqtt.managed() && retires_native_encoder(reason) {
                                 let retired = {
                                     let mut guard = current_session.lock().await;
                                     if guard.as_ref().is_some_and(|s| s.viewer_id == viewer_id
@@ -705,7 +715,7 @@ impl Bridge {
                             }
                             if let Err(e) = self
                                 .on_offer(
-                                    viewer_id,
+                                    viewer_id.clone(),
                                     sdp,
                                     trace_id,
                                     &mqtt,
@@ -717,6 +727,7 @@ impl Bridge {
                             {
                                 error!(error = format!("{:#}", e), "handle offer failed");
                                 pending_remote_ice.clear();
+                                mqtt.closed(&viewer_id).await?;
                             } else {
                                 flush_pending_remote_ice(
                                     &current_session,
@@ -1189,7 +1200,7 @@ impl Bridge {
             install_id,
             viewer_id: viewer_id.clone(),
             trace_id: trace_id.clone(),
-            bind_generation: 1,
+            bind_generation: FIRST_ENCODER_GENERATION,
             adb: adb.clone(),
             apply_rung: None,
             announce_restarted: false,
@@ -1254,7 +1265,7 @@ impl Bridge {
             adb: plan.adb.clone(),
             control: control_slot,
             keyframes_observed,
-            encoder_generation: 0,
+            encoder_generation: FIRST_ENCODER_GENERATION,
             restarting_encoder,
             last_encoder_attached: std::time::Instant::now(),
             ice_phase,
@@ -1920,6 +1931,29 @@ async fn live_control(slot: &ControlSlot) -> Option<Arc<ControlSocket>> {
     slot.read().await.clone()
 }
 
+fn retires_native_encoder(reason: &str) -> bool {
+    matches!(
+        reason,
+        "video-eof" | "video-error" | "encoder-start-error" | "keyframe-stuck"
+    )
+}
+
+/// A native gesture refers to a frame from exactly one encoder. Re-check
+/// after the asynchronous USB authorization, before using the control socket.
+async fn input_generation(
+    current_session: &Arc<Mutex<Option<Session>>>,
+    owner: u64,
+    recovery: Option<&VideoRecovery>,
+) -> Option<u64> {
+    let guard = current_session.lock().await;
+    let session = guard.as_ref()?;
+    let frames = session.keyframes_observed.load(Ordering::Relaxed);
+    (session.install_id == owner
+        && !session.restarting_encoder.load(Ordering::Acquire)
+        && frames > recovery.map_or(0, |attempt| attempt.baseline))
+    .then_some(session.encoder_generation)
+}
+
 async fn session_generation(
     current_session: &Arc<Mutex<Option<Session>>>,
     viewer_id: &str,
@@ -2061,15 +2095,31 @@ fn spawn_encoder_attach(
                     error = format!("{error:#}"),
                     viewer = %plan.viewer_id,
                     reason = plan.reason,
-                    "encoder start failed — PeerConnection kept without media"
+                    "encoder start failed"
                 );
-                if let Some(session) = current_session.lock().await.as_mut() {
-                    if session.install_id == plan.install_id {
-                        session.restarting_encoder.store(false, Ordering::Release);
+                {
+                    let mut guard = current_session.lock().await;
+                    let Some(session) = guard.as_mut() else {
+                        return;
+                    };
+                    if session.install_id != plan.install_id
+                        || session.encoder_generation != plan.bind_generation
+                    {
+                        return;
                     }
+                    session.restarting_encoder.store(false, Ordering::Release);
+                    health.scrcpy_running.store(false, Ordering::Relaxed);
+                    SCRCPY_RUNNING.set(0);
                 }
-                health.scrcpy_running.store(false, Ordering::Relaxed);
-                SCRCPY_RUNNING.set(0);
+                let _ = internal_tx
+                    .send(BridgeInternalEvent::RestartEncoder {
+                        install_id: plan.install_id,
+                        viewer_id: plan.viewer_id,
+                        generation: plan.bind_generation,
+                        reason: "encoder-start-error",
+                        target: None,
+                    })
+                    .await;
                 return;
             }
         };
@@ -2391,6 +2441,8 @@ async fn run_event_pump(
                 debug!("event pump cancelled");
                 return;
             }
+            // The direct USB host caps the encoder at the lowest rung. Other
+            // native clients and MQTT keep their existing bandwidth adaptation.
             _ = bwe_tick.tick() => {
                 if keyframes_observed.load(Ordering::Relaxed) == 0 {
                     continue;
@@ -2514,6 +2566,10 @@ async fn run_event_pump(
                                 .await
                             {
                                 warn!(error = %e, "failed to queue keyframe encoder restart");
+                            }
+                            if mqtt.managed() {
+                                // No input can pass while the supervisor retires this peer.
+                                return;
                             }
                         }
                     }
@@ -2652,7 +2708,19 @@ async fn run_event_pump(
                         let parsed = datachannel::parse(text.as_bytes());
                         let needs_gate = !matches!(parsed, Ok(ControlIn::Ping { .. } | ControlIn::Stats { .. } | ControlIn::ViewerReady { .. } | ControlIn::RequestKeyframe));
                         let permit = if mqtt.managed() && needs_gate {
-                            match mqtt.authorize(&viewer_id, &text).await {
+                            let before = input_generation(&current_session, owner_install_id, recovery.as_ref()).await;
+                            let decision = async {
+                                let generation = before.ok_or_else(|| anyhow::anyhow!("video unavailable"))?;
+                                let permit = mqtt.authorize(&viewer_id, &text).await?;
+                                if input_generation(&current_session, owner_install_id, recovery.as_ref()).await != Some(generation) {
+                                    if let Some(id) = permit {
+                                        mqtt.not_dispatched(&id).await?;
+                                    }
+                                    anyhow::bail!("encoder changed during authorization");
+                                }
+                                Ok::<_, anyhow::Error>(permit)
+                            }.await;
+                            match decision {
                                 Ok(id) => id,
                                 Err(_) => {
                                     let input: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
@@ -2773,6 +2841,7 @@ async fn run_event_pump(
                                     install_id: owner_install_id,
                                 })
                                 .await;
+                            let _ = mqtt.closed(&viewer_id).await;
                             tokio::spawn(async move { session.shutdown().await; });
                             SCRCPY_RUNNING.set(0);
                         }
@@ -4097,6 +4166,168 @@ mod tests {
             video_eof_action(false, true),
             EncoderEofAction::RestartKeepPc
         );
+    }
+
+    // ── failed encoder starts ─────────────────────────────────────────────
+
+    type FailedStart = (
+        Arc<Mutex<Option<Session>>>,
+        mpsc::Receiver<BridgeInternalEvent>,
+        mpsc::Sender<BridgeInternalEvent>,
+        EncoderAttachPlan,
+    );
+
+    /// A session installed exactly as for an offer. The serial and port do
+    /// not exist, so every encoder start fails without touching a device.
+    async fn installed_session() -> FailedStart {
+        let bridge = Bridge::new(make_cli(), HealthFlags::default());
+        let current = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::channel(4);
+        let plan = bridge
+            .install_ice_session(
+                WebRtcPeer::spawn(PeerOptions::default()).unwrap(),
+                "viewer".into(),
+                None,
+                None,
+                Adb::new("no-such-device", "127.0.0.1", 1),
+                Arc::new(Signaling::discard()),
+                Arc::new(RwLock::new(sample_scrcpy_cfg())),
+                current.clone(),
+                tx.clone(),
+                String::new(),
+                String::new(),
+                Instant::now(),
+            )
+            .await;
+        (current, rx, tx, plan)
+    }
+
+    fn attach(
+        current: &Arc<Mutex<Option<Session>>>,
+        tx: &mpsc::Sender<BridgeInternalEvent>,
+        plan: EncoderAttachPlan,
+    ) {
+        spawn_encoder_attach(
+            HealthFlags::default(),
+            Arc::new(RwLock::new(sample_scrcpy_cfg())),
+            current.clone(),
+            tx.clone(),
+            plan,
+            None,
+            None,
+        );
+    }
+
+    #[test]
+    fn native_video_failure_retires_the_peer_but_bandwidth_selection_does_not() {
+        for reason in [
+            "video-eof",
+            "video-error",
+            "encoder-start-error",
+            "keyframe-stuck",
+        ] {
+            assert!(retires_native_encoder(reason));
+        }
+        assert!(!retires_native_encoder("bwe"));
+    }
+
+    #[tokio::test]
+    async fn gestures_require_a_live_keyframe_from_the_same_encoder() {
+        let (current, _, _, plan) = installed_session().await;
+        let owner = plan.install_id;
+        let (frames, restarting) = {
+            let guard = current.lock().await;
+            let session = guard.as_ref().unwrap();
+            (
+                session.keyframes_observed.clone(),
+                session.restarting_encoder.clone(),
+            )
+        };
+        restarting.store(false, Ordering::Release);
+        assert_eq!(input_generation(&current, owner, None).await, None);
+        frames.store(1, Ordering::Relaxed);
+        let before = input_generation(&current, owner, None).await.unwrap();
+        assert_eq!(input_generation(&current, owner + 1, None).await, None);
+        let recovery = VideoRecovery {
+            baseline: 1,
+            deadline: Instant::now(),
+            attempts: 1,
+        };
+        assert_eq!(
+            input_generation(&current, owner, Some(&recovery)).await,
+            None
+        );
+        frames.store(2, Ordering::Relaxed);
+        assert_eq!(
+            input_generation(&current, owner, Some(&recovery)).await,
+            Some(before)
+        );
+        let _ = prepare_encoder_restart(current.lock().await.as_mut().unwrap(), None, "bwe");
+        assert_eq!(input_generation(&current, owner, None).await, None);
+        restarting.store(false, Ordering::Release);
+        assert_ne!(
+            input_generation(&current, owner, None).await.unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn lowest_video_cap_stays_fixed_during_bandwidth_changes() {
+        let start = std::time::Instant::now();
+        let mut bwe = BweController::new(720, 720, start);
+        for second in 1..=60 {
+            let bps = if second < 30 { 100_000 } else { 30_000_000 };
+            assert!(matches!(
+                bwe.observe(Some(bps), start + Duration::from_secs(second)),
+                BweDecision::Hold
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_first_start_is_reported_and_allows_the_next_restart() {
+        let (current, mut rx, tx, plan) = installed_session().await;
+        attach(&current, &tx, plan);
+        let event = timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the failure must reach the session loop")
+            .unwrap();
+        let BridgeInternalEvent::RestartEncoder {
+            install_id,
+            generation,
+            reason,
+            ..
+        } = event
+        else {
+            panic!("unexpected event");
+        };
+        assert_eq!(reason, "encoder-start-error");
+        let guard = current.lock().await;
+        let session = guard.as_ref().expect("the peer is kept");
+        // Native: the loop retires this session. MQTT: a later trigger, which
+        // uses the live generation, may start the encoder again.
+        assert!(encoder_event_matches(
+            (session.install_id, session.encoder_generation),
+            (install_id, generation)
+        ));
+        assert!(!session.restarting_encoder.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn failure_of_an_older_start_leaves_the_newer_one_alone() {
+        let (current, mut rx, tx, first) = installed_session().await;
+        {
+            let mut guard = current.lock().await;
+            let _ = prepare_encoder_restart(guard.as_mut().unwrap(), None, "viewport");
+        }
+        attach(&current, &tx, first);
+        assert!(timeout(Duration::from_secs(3), rx.recv()).await.is_err());
+        let guard = current.lock().await;
+        assert!(guard
+            .as_ref()
+            .unwrap()
+            .restarting_encoder
+            .load(Ordering::Acquire));
     }
 
     // ── configure merge (must not imply a live-session restart) ───────────
