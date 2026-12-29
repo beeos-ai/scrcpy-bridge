@@ -73,8 +73,21 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 
 ## Distribution
 
-Release artifacts are produced on every `scrcpy-bridge-v*` git tag by the
-workflow in `.github/workflows/release.yml`:
+The two tag families in [release.yml](.github/workflows/release.yml) share
+the locked toolchain and native builds. Use a lightweight tag on the reviewed
+main commit. Both publication paths require approval in `production`.
+
+| Tag | Publication | Consumers |
+| --- | --- | --- |
+| `scrcpy-bridge-local-vX.Y.Z` | Seven archives and SHA-256 files on GitHub, with `latest` unchanged | Desktop pins this exact tag |
+| `scrcpy-bridge-vX.Y.Z` | Existing image promotion and GitHub release | Cloud devices and default CLI downloads |
+
+For a local release, use the exact Cargo package version. For example, push
+`<reviewed-sha>:refs/tags/scrcpy-bridge-local-v0.1.45` to the repository.
+Verify the cloud jobs are skipped, then approve the binary job. It does not
+push images, send backend events or publish Desktop. Verify the new assets
+by tag. If builds need to be repeated, rerun all jobs so the attempt-specific
+artifacts match. Never move a released tag.
 
 | Target                          | Artifact                                          | Consumer                   |
 |---------------------------------|---------------------------------------------------|----------------------------|
@@ -102,10 +115,10 @@ set `BEEOS_SCRCPY_BRIDGE_RELEASE_URL` to a base URL that serves the same
 `scrcpy-bridge-<target-triple>.{tar.gz,zip}` file names. `beeos device upgrade`
 force-refreshes the managed binary alongside the Python device-agent venv.
 
-Release tags run one shared Linux quality/build job, keep macOS and Windows
+Cloud tags run one shared Linux quality/build job, keep macOS and Windows
 artifacts on their native GitHub-hosted runners, publish a complete OCIR
 staging candidate, then wait for the protected `production` environment
-before promoting the exact digest. GitHub Releases remain draft until that
+before promoting the exact digest. Cloud releases remain draft until that
 promotion succeeds. Repository environments provide `OCIR_USERNAME`,
 `OCIR_AUTH_TOKEN`, and `BACKEND_RELEASE_TOKEN`; OCIR is authoritative and
 GHCR tags are digest-identical mirrors. AWS mirroring is a separate manual,
