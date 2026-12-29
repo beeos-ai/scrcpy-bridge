@@ -40,5 +40,5 @@ if grep -Fq 'if (( ${#pids[@]} == 2 ))' "$workflow"; then
   echo "parallel cross is forbidden: it hung 0.1.38 with Compile requests=0" >&2
   exit 1
 fi
-grep -Fq 'runs-on: macos-14' "$workflow"
+grep -Fq 'runs-on: macos-15' "$workflow"
 grep -Fq 'runs-on: windows-2022' "$workflow"
